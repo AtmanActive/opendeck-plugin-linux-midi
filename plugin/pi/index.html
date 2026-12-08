@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MIDI Button</title>
+<style>
+	:root {
+		--bg: #2d2d2d; --field: #3d3d3d; --text: #d8d8d8; --muted: #9a9a9a;
+		--line: #454545; --accent: #f7821b; --bad: #e0605a; --good: #5fd38a;
+	}
+	/* Dark native controls: WebKitGTK otherwise paints form fields with the light GTK theme. */
+	:root { color-scheme: dark; }
+	html, body { margin: 0; background: var(--bg); color: var(--muted); font: 9pt system-ui, sans-serif; }
+	body { padding: 8px 10px 12px; }
+	.row { display: grid; grid-template-columns: 96px 1fr; align-items: center; gap: 8px; margin: 6px 0; }
+	.row > label { text-align: right; color: var(--muted); }
+	select, input[type=number] {
+		-webkit-appearance: none; appearance: none;
+		width: 100%; box-sizing: border-box; margin: 0; padding: 4px 6px;
+		background-color: var(--field); color: var(--text); border: 1px solid var(--line); border-radius: 3px;
+		font: 600 10pt/1.4 system-ui, sans-serif; outline: none;
+	}
+	select {
+		padding-right: 24px; cursor: pointer;
+		background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M0 0h10L5 6z' fill='%23d8d8d8'/%3E%3C/svg%3E");
+		background-repeat: no-repeat; background-position: right 8px center;
+	}
+	option { background-color: var(--field); color: var(--text); }
+	input[type=number]::-webkit-inner-spin-button { opacity: 0.6; }
+	select:focus, input:focus { border-color: var(--accent); }
+	input[type=checkbox] { accent-color: var(--accent); width: 16px; height: 16px; margin: 0; }
+	.status { grid-column: 2; margin-top: -3px; font-size: 8pt; min-height: 1em; }
+	.status.bad { color: var(--bad); }
+	.status.good { color: var(--good); }
+	.hint { grid-column: 2; font-size: 8pt; color: #7d7d7d; margin-top: -3px; }
+	hr { border: 0; border-top: 1px solid var(--line); margin: 10px 0; }
+	button {
+		background: var(--field); color: var(--text); border: 1px solid #969696; border-radius: 3px;
+		height: 24px; padding: 0 10px; font: 600 9pt system-ui, sans-serif; cursor: pointer;
+	}
+	.hidden { display: none; }
+	#nomidi { color: var(--bad); margin: 4px 0 8px; }
+</style>
+</head>
+<body>
+	<div id="nomidi" class="hidden">The ALSA sequencer is not available to the plugin (is the snd_seq module loaded?).</div>
+
+	<div class="row"><label for="in">MIDI input</label><select id="in"></select></div>
+	<div class="row"><span></span><div id="inStatus" class="status"></div></div>
+	<div class="row"><label for="out">MIDI output</label><select id="out"></select></div>
+	<div class="row"><span></span><div id="outStatus" class="status"></div></div>
+	<div class="row"><span></span><div><button id="refresh" type="button">Refresh ports</button></div></div>
+
+	<hr>
+
+	<div class="row"><label for="buttonType">Button type</label>
+		<select id="buttonType">
+			<option value="mute">Mute</option>
+			<option value="mcu">Mackie Control Transport</option>
+		</select></div>
+	<div class="row"><label for="behaviour">Behaviour</label><select id="behaviour"></select></div>
+	<div class="row hidden" id="mcuRow"><label for="mcuButton">MCU button</label><select id="mcuButton"></select></div>
+	<div class="row"><label for="icon">Icon</label><select id="icon"></select></div>
+	<div class="row hidden" id="mcuHintRow"><span></span><div id="mcuHint" class="hint"></div></div>
+	<div id="midiFields">
+	<div class="row"><label for="channel">Channel</label><select id="channel"></select></div>
+	<div class="row"><label for="eventType">Event</label>
+		<select id="eventType">
+			<option value="cc">Control Change</option>
+			<option value="note">Note</option>
+			<option value="pc">Program Change</option>
+			<option value="pb">Pitch Bend</option>
+		</select></div>
+	<div class="row" id="numberRow"><label for="number" id="numberLabel">Controller</label>
+		<input id="number" type="number" min="0" max="127" step="1"></div>
+	<div class="row"><label for="onValue" id="onLabel">On value</label>
+		<input id="onValue" type="number" min="0" max="127" step="1"></div>
+	<div class="row"><label for="offValue" id="offLabel">Off value</label>
+		<input id="offValue" type="number" min="0" max="127" step="1"></div>
+	<div class="row"><span></span><div id="valueHint" class="hint"></div></div>
+	<div class="row"><label for="inverted">Inverted</label><input id="inverted" type="checkbox"></div>
+	<div class="row"><span></span><div id="invertHint" class="hint"></div></div>
+	</div>
+
+<script>
+"use strict";
+
+const KIND = {
+	cc:   { number: "Controller", on: "On value", off: "Off value", max: 127, defOn: 127, defOff: 0,
+	        hint: "Incoming values nearer to On count as on." },
+	note: { number: "Note", on: "On velocity", off: "Off velocity", max: 127, defOn: 127, defOff: 0,
+	        hint: "Off velocity 0 sends Note Off; incoming Note Off counts as off." },
+	pc:   { number: null, on: "On program", off: "Off program", max: 127, defOn: 1, defOff: 0,
+	        hint: "Programs 0–127. Other incoming programs are ignored." },
+	pb:   { number: null, on: "On value", off: "Off value", max: 16383, defOn: 16383, defOff: 0,
+	        hint: "0–16383, centre 8192. Incoming values nearer to On count as on." },
+};
+
+// Behaviours offered for each button type; the first is the default.
+// A label may depend on the event type (what the On/Off values mean).
+const BEHAVIOURS = {
+	mute: [
+		{ value: "toggle", label: (kind) => "Mute toggle via " +
+			({ note: "velocity", pc: "program", pb: "bend value" }[kind] || "value") },
+		{ value: "single", label: () => "Mute toggle single value",
+		  noOff: true, note: "Each press sends the On value and the receiver toggles. An incoming On value flips the key too." },
+	],
+	mcu: [
+		{ value: "default", label: () => "Default" },
+	],
+};
+
+// Mackie Control buttons: [value, label, note]. Notes 84-95 are the transport
+// group, 96-101 the cursor / zoom / scrub keys by the jog wheel.
+const MCU = [
+	["marker", "Marker", 84], ["nudge", "Nudge", 85], ["cycle", "Cycle", 86],
+	["drop", "Drop", 87], ["replace", "Replace", 88], ["click", "Click", 89],
+	["solo", "Solo", 90], ["rewind", "Rewind", 91], ["forward", "Fast Forward", 92],
+	["stop", "Stop", 93], ["play", "Play", 94], ["record", "Record", 95],
+	["up", "Cursor Up", 96], ["down", "Cursor Down", 97], ["left", "Cursor Left", 98],
+	["right", "Cursor Right", 99], ["zoom", "Zoom", 100], ["scrub", "Scrub", 101],
+];
+
+// Built-in icons offered for each button type.
+const ICONS = {
+	mute: [["speaker", "Speaker"], ["microphone", "Microphone"], ["headphones", "Headphones"],
+	       ["keyboard", "Keyboard"], ["drums", "Drums"], ["guitar", "Guitar"], ["tape", "Tape reel"]],
+	mcu: MCU.map(([v, l]) => ["mcu-" + v, l]),
+};
+
+const $ = (id) => document.getElementById(id);
+let ws = null, context = null, settings = {};
+let ports = { inputs: [], outputs: [] }, resolved = { in: null, out: null };
+
+for (let c = 1; c <= 16; c++) $("channel").add(new Option(String(c), String(c)));
+for (const [v, l] of MCU) $("mcuButton").add(new Option(l, v));
+let lastMcu = "play"; // MCU button the icon was last matched to
+
+function portLabel(p) {
+	const where = "[" + p.addr + "] ";
+	if (p.alias) return where + p.alias + " (" + p.name + ")";
+	if (p.client && !p.name.startsWith(p.client)) return where + p.client + ": " + p.name;
+	return where + p.name;
+}
+
+function fillPorts(select, list, saved, resolvedAddr) {
+	select.textContent = "";
+	select.add(new Option("— none —", ""));
+	for (const p of list) select.add(new Option(portLabel(p), p.addr));
+	let value = "";
+	if (resolvedAddr) value = resolvedAddr;
+	else if (saved && saved.addr) {
+		// configured but not present right now: keep it visible and selected
+		select.add(new Option("[" + saved.addr + "] " + (saved.name || "?") + " (not present)", saved.addr));
+		value = saved.addr;
+	}
+	select.value = value;
+}
+
+function setStatus(el, saved, addr) {
+	if (!saved || !saved.addr) { el.textContent = ""; el.className = "status"; return; }
+	if (addr) {
+		el.textContent = addr === saved.addr ? "Connected" : "Connected (moved to " + addr + ")";
+		el.className = "status good";
+	} else {
+		el.textContent = "Port not present — reconnects automatically when it appears";
+		el.className = "status bad";
+	}
+}
+
+function renderPorts() {
+	fillPorts($("in"), ports.inputs, settings.inputPort, resolved.in);
+	fillPorts($("out"), ports.outputs, settings.outputPort, resolved.out);
+	renderStatus();
+}
+
+function renderStatus() {
+	setStatus($("inStatus"), settings.inputPort, resolved.in);
+	setStatus($("outStatus"), settings.outputPort, resolved.out);
+}
+
+function behavioursFor(type) {
+	return BEHAVIOURS[type] || BEHAVIOURS.mute;
+}
+
+function renderBehaviours(selected) {
+	const sel = $("behaviour"), kind = $("eventType").value;
+	const list = behavioursFor($("buttonType").value);
+	if (selected === undefined) selected = sel.value;
+	sel.textContent = "";
+	for (const b of list) sel.add(new Option(b.label(kind), b.value));
+	sel.value = list.some((b) => b.value === selected) ? selected : list[0].value;
+}
+
+function defaultIcon(type) {
+	return type === "mcu" ? "mcu-" + $("mcuButton").value : "speaker";
+}
+
+function renderIcons(selected) {
+	const sel = $("icon"), type = $("buttonType").value;
+	const list = ICONS[type] || ICONS.mute;
+	sel.textContent = "";
+	for (const [v, l] of list) sel.add(new Option(l, v));
+	sel.value = list.some(([v]) => v === selected) ? selected : defaultIcon(type);
+}
+
+function renderType() {
+	const mcu = $("buttonType").value === "mcu";
+	$("midiFields").classList.toggle("hidden", mcu);
+	$("mcuRow").classList.toggle("hidden", !mcu);
+	$("mcuHintRow").classList.toggle("hidden", !mcu);
+	const b = MCU.find(([v]) => v === $("mcuButton").value);
+	if (b) $("mcuHint").textContent = "Sends Note On " + b[2] + " on channel 1: velocity 127 on press, 0 on release. " +
+		"The key lights while the host sends the note back.";
+}
+
+function renderKind() {
+	const k = KIND[$("eventType").value] || KIND.cc;
+	renderBehaviours();
+	$("numberRow").classList.toggle("hidden", !k.number);
+	if (k.number) $("numberLabel").textContent = k.number;
+	$("onLabel").textContent = k.on;
+	$("offLabel").textContent = k.off;
+	$("onValue").max = $("offValue").max = String(k.max);
+	const b = behavioursFor($("buttonType").value).find((x) => x.value === $("behaviour").value);
+	$("offValue").closest(".row").classList.toggle("hidden", !!(b && b.noOff));
+	$("valueHint").textContent = b && b.note ? b.note : k.hint;
+	$("invertHint").textContent = $("inverted").checked
+		? "MIDI on shows the key as unmuted."
+		: "MIDI on shows the key as muted.";
+}
+
+function renderSettings() {
+	const s = settings;
+	$("buttonType").value = s.buttonType || "mute";
+	if (!$("buttonType").value) $("buttonType").value = "mute";
+	$("mcuButton").value = s.mcuButton || "play";
+	if (!$("mcuButton").value) $("mcuButton").value = "play";
+	lastMcu = $("mcuButton").value;
+	renderBehaviours(s.behaviour);
+	renderIcons(s.icon);
+	renderType();
+	$("channel").value = String(s.channel || 1);
+	$("eventType").value = s.eventType || "cc";
+	const k = KIND[$("eventType").value] || KIND.cc;
+	$("number").value = s.number ?? 0;
+	$("onValue").value = s.onValue ?? k.defOn;
+	$("offValue").value = s.offValue ?? k.defOff;
+	$("inverted").checked = !!s.inverted;
+	renderKind();
+	renderPorts();
+}
+
+function clampInput(el, max) {
+	let v = parseInt(el.value, 10);
+	if (!Number.isFinite(v)) v = 0;
+	v = Math.min(Math.max(v, 0), max);
+	el.value = v;
+	return v;
+}
+
+function portFrom(select, list) {
+	const addr = select.value;
+	if (!addr) return null;
+	const p = list.find((x) => x.addr === addr);
+	if (p) return { addr: p.addr, client: p.client, name: p.name };
+	return settings[select.id === "in" ? "inputPort" : "outputPort"] || null; // the "not present" entry
+}
+
+function save() {
+	const kind = $("eventType").value;
+	const k = KIND[kind] || KIND.cc;
+	settings = Object.assign({}, settings, {
+		inputPort: portFrom($("in"), ports.inputs),
+		outputPort: portFrom($("out"), ports.outputs),
+		buttonType: $("buttonType").value,
+		behaviour: $("behaviour").value,
+		mcuButton: $("mcuButton").value,
+		icon: $("icon").value,
+		channel: parseInt($("channel").value, 10) || 1,
+		eventType: kind,
+		number: clampInput($("number"), 127),
+		onValue: clampInput($("onValue"), k.max),
+		offValue: clampInput($("offValue"), k.max),
+		inverted: $("inverted").checked,
+	});
+	send({ event: "setSettings", context, payload: settings });
+	renderStatus();
+}
+
+function send(obj) {
+	if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+}
+
+function requestPorts() {
+	send({ event: "sendToPlugin", context, payload: { request: "ports" } });
+}
+
+$("eventType").addEventListener("change", () => {
+	const k = KIND[$("eventType").value];
+	$("onValue").value = k.defOn;
+	$("offValue").value = k.defOff;
+	renderKind();
+	save();
+});
+$("buttonType").addEventListener("change", () => {
+	renderBehaviours(behavioursFor($("buttonType").value)[0].value);
+	renderIcons(defaultIcon($("buttonType").value));
+	renderType();
+	renderKind();
+	save();
+});
+$("mcuButton").addEventListener("change", () => {
+	// keep the icon in step with the button unless another icon was picked
+	if ($("icon").value === "mcu-" + lastMcu) $("icon").value = "mcu-" + $("mcuButton").value;
+	lastMcu = $("mcuButton").value;
+	renderType();
+	save();
+});
+$("inverted").addEventListener("change", () => { renderKind(); save(); });
+$("behaviour").addEventListener("change", () => { renderKind(); save(); });
+for (const id of ["in", "out", "icon", "channel", "number", "onValue", "offValue"])
+	$(id).addEventListener("change", save);
+$("refresh").addEventListener("click", requestPorts);
+
+// Called by OpenDeck (Stream Deck SDK convention).
+function connectElgatoStreamDeckSocket(port, uuid, registerEvent, info, actionInfo) {
+	const ai = JSON.parse(actionInfo);
+	context = uuid;
+	settings = (ai.payload && ai.payload.settings) || {};
+	renderSettings();
+
+	ws = new WebSocket("ws://127.0.0.1:" + port);
+	ws.onopen = () => {
+		send({ event: registerEvent, uuid });
+		requestPorts();
+	};
+	ws.onmessage = (e) => {
+		const msg = JSON.parse(e.data);
+		if (msg.event === "didReceiveSettings") {
+			settings = (msg.payload && msg.payload.settings) || {};
+			renderSettings();
+		} else if (msg.event === "sendToPropertyInspector") {
+			const p = msg.payload || {};
+			$("nomidi").classList.toggle("hidden", p.midi !== false);
+			resolved = { in: p.inResolved || null, out: p.outResolved || null };
+			if (p.type === "ports") {
+				ports = { inputs: p.inputs || [], outputs: p.outputs || [] };
+				renderPorts();
+			} else {
+				renderStatus();
+			}
+		}
+	};
+}
+</script>
+</body>
+</html>

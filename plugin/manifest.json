@@ -1,0 +1,30 @@
+{
+	"Name": "Linux MIDI",
+	"Description": "Send MIDI from keys and show MIDI feedback on them, through ALSA sequencer ports (snd_seq_dummy included)",
+	"Author": "AtmanActive",
+	"Version": "0.1.0",
+	"SDKVersion": 2,
+	"Icon": "icons/plugin",
+	"Category": "Linux MIDI",
+	"CategoryIcon": "icons/category",
+	"URL": "https://github.com/AtmanActive/opendeck-plugin-linux-midi",
+	"CodePathLin": "opendeck-linux-midi",
+	"OS": [{ "Platform": "linux" }],
+	"Software": { "MinimumVersion": "6.0" },
+	"Actions": [
+		{
+			"UUID": "com.atmanactive.linuxmidi.button",
+			"Name": "MIDI Button",
+			"Icon": "icons/action",
+			"Tooltip": "Send a MIDI event on press; follow MIDI feedback on the key",
+			"PropertyInspectorPath": "pi/index.html",
+			"Controllers": ["Keypad"],
+			"DisableAutomaticStates": true,
+			"SupportedInMultiActions": true,
+			"States": [
+				{ "Image": "icons/unmuted", "Name": "Unmuted", "TitleAlignment": "bottom", "FontSize": 14 },
+				{ "Image": "icons/muted", "Name": "Muted", "TitleAlignment": "bottom", "FontSize": 14 }
+			]
+		}
+	]
+}
